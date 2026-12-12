@@ -2,13 +2,10 @@
 RNN network
 '''
 
-from turtle import delay
-
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from colorstrings import colorstrings as cs
 from collections import namedtuple
 
 # Use PyTorch's internal namedtuple for custom load_state_dict results
@@ -20,90 +17,6 @@ def freeze(module):
     for name, pars in module.named_parameters():
         if pars is not None:
             pars.requires_grad = False
-
-def print_parameters (llr):
-    sd = llr.state_dict()
-    for i, (n, p) in enumerate(sd.items()):
-        print(cs.RED + f"{n}" + cs.END)
-        print(80*"-")
-        print(p)
-        if i < len(sd) - 1:
-            print(80*"=")
-    return
-
-def print_parameters_comp (source, target):
-
-    src_keys = source.keys()
-    tgt_keys = target.keys()
-    common_keys = list(set(src_keys).intersection(set(tgt_keys)))
-    tgt_missed_keys = list(set(src_keys) - set(tgt_keys))
-    src_missed_keys = list(set(tgt_keys) - set(src_keys))
-    if len(common_keys):
-        print(cs.BOLD + cs.RED, "Common keys", cs.END)
-        for i, n in enumerate(common_keys):
-            print(cs.BOLD + cs.CYAN + f"{n}" + cs.END)
-            print(80*"-")
-            print(cs.BOLD + f"source[{n}]" + cs.END)
-            print(source[n])
-            print(cs.BOLD + f"target[{n}]" + cs.END)
-            print(target[n])
-            if i < len(common_keys) - 1:
-                print(80*"=")
-    if len(tgt_missed_keys):
-        print(cs.BOLD + cs.RED, "Keys missing in target", cs.END)
-        for i, n in enumerate(tgt_missed_keys):
-            print(cs.BOLD + cs.CYAN + f"{n}" + cs.END)
-            print(80*"-")
-            print(cs.BOLD + f"source[{n}]" + cs.END)
-            print(source[n])
-            if i < len(tgt_missed_keys) - 1:
-                print(80*"=")
-    if len(src_missed_keys):
-        print(cs.BOLD + cs.RED, "Keys missing in source", cs.END)
-        for i, n in enumerate(tgt_missed_keys):
-            print(cs.BOLD + cs.CYAN + f"{n}" + cs.END)
-            print(80*"-")
-            print(cs.BOLD + f"target[{n}]" + cs.END)
-            print(target[n])
-            if i < len(src_missed_keys) - 1:
-                print(80*"=")
-    return
-
-def state_dicts_equal (source, target):
-    '''
-    \"Equal\" is not quite an equality.
-
-    We check that for the parameters that are not None in `target`
-    the values are actually the same as in the `source`.
-    '''
-    src_keys = source.keys()
-    tgt_keys = target.keys()
-    common_keys = list(set(src_keys).intersection(set(tgt_keys)))
-
-    for k in common_keys:
-        v1 = source[k]
-        v2 = target[k]
-        if isinstance(v2, torch.Tensor):
-            if (isinstance(v1, torch.Tensor) and not torch.equal(v1, v2)) or (v1 is None) :
-                return False
-    return True
-
-
-
-class LinearWeightDropout(nn.Linear):
-    '''
-    Linear layer with weights dropout (synaptic failures)
-    '''
-    def __init__(self, in_features, out_features, drop_p=0.0, **kwargs):
-        super().__init__(in_features, out_features, **kwargs)
-        self.drop_p = drop_p
-
-    def forward(self, input):
-        new_weight = (torch.rand((input.shape[0], *self.weight.shape), device=input.device) > self.drop_p) * self.weight[None, :, :]
-        output = torch.bmm(new_weight, input[:, :, None])[:, :, 0] / (1. - self.drop_p)
-        if self.bias is None:
-            return output
-        return output + self.bias
 
 class FullRankLinear(nn.Linear):
     max_rank = None
@@ -208,7 +121,6 @@ class RNN (nn.Module):
 
         super(RNN, self).__init__()
         init=init_weights
-        print('sim_id', sim_id)
         self._model_filename=model_filename
 
         self.device = device
@@ -266,12 +178,6 @@ class RNN (nn.Module):
         if 'h2o' in to_freeze:
             freeze(self.h2o)
 
-        # print("print_parameters(self.i2h)")
-        # print_parameters(self.i2h)
-        # print("print_parameters(self.h2h)")
-        # print_parameters(self.h2h)
-        # print("print_parameters(self.h2o)")
-        # print_parameters(self.h2o)
 
     def load_state_dict(self, state_dict, strict=True, modules_to_load=None):
         """
@@ -315,7 +221,6 @@ class RNN (nn.Module):
 
 
     def initialize_weights(self, init, seed=None):
-        print('init', init)
 
         if seed is not None:
             torch.manual_seed(1990+seed)
@@ -471,7 +376,7 @@ class RNNEncoder(nn.Module):
         super(RNNEncoder, self).__init__()
         
         # RNN: d_input -> d_latent (via h2o layer)
-        self.rnn = RNN(d_input, d_hidden, num_layers, d_latent, nonlinearity=nonlinearity, device=device,
+        self.rnn = RNN(d_input, d_hidden, 1, d_latent, nonlinearity=nonlinearity, device=device,
             model_filename=model_filename, from_file=from_file,
             to_freeze=to_freeze, init_weights=init_weights, layer_type=layer_type)
     
@@ -480,7 +385,7 @@ class RNNEncoder(nn.Module):
         # output: (sequence_length, batch_size, d_hidden)
         # h: (num_layers, batch_size, d_hidden)
         hidden, output = self.rnn(x, delay=delay)
-        latent = output
+        latent = output.repeat(x.shape[0], 1, 1)
         # return activity of latent layer at end of sequence
         # latent = F.relu(latent)
         return hidden, latent
@@ -506,11 +411,11 @@ class RNNDecoder(nn.Module):
         # filled_tensor[0,:] = latent
 
         hidden, output = self.rnn(latent, delay=delay)
-        return output
+        return hidden, output
 
 class RNNAutoencoder(nn.Module):
     def __init__(self, d_input, d_hidden, num_layers, d_latent, sequence_length,
-            nonlinearity='linear',
+            nonlinearity='relu',
             device="cpu",
             model_filename=None, # file with model parameters
             to_freeze = [], # parameters to keep frozen; list with elements in ['i2h', 'h2h', 'h2o']
@@ -522,14 +427,12 @@ class RNNAutoencoder(nn.Module):
         self.d_input = d_input
         self.d_hidden = d_hidden
         self.d_latent = d_latent
-        # self.d_latent_hidden = d_latent_hidden  
         self.num_layers = num_layers
         self.sequence_length = sequence_length
         self.device = device
 
         self.encoder = RNNEncoder(d_input, d_hidden, num_layers, d_latent, nonlinearity, device,
             model_filename, from_file, to_freeze, init_weights, layer_type)
-        # self.latent = RNN(d_latent, d_latent_hidden, num_layers, d_latent, nonlinearity, layer_type=nn.Linear)
 
         # Decoder takes d_latent (8-dim) as input from encoder's h2o output
         self.decoder = RNNDecoder(d_latent, d_hidden, num_layers, d_input, nonlinearity, device,
@@ -552,6 +455,6 @@ class RNNAutoencoder(nn.Module):
 
         # hidden is the output sequence, latent = hidden[-1]
         hidden, latent = self.encoder(x, delay=delay)
-        reconstruction = self.decoder(latent)
+        hidden, reconstruction = self.decoder(latent)
 
         return hidden, latent, reconstruction

@@ -1,0 +1,353 @@
+"""Token-by-token reconstruction, restored from Git commit 1f81f53."""
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from .RNN_seq import LowRankLinear, LoadStateDictResult, freeze
+
+
+class RNN (nn.Module):
+
+    def __init__(self, d_input, d_hidden, num_layers, d_output,
+            output_activation=None, # choose btw softmax for classification vs linear for regression tasks
+            drop_l=None,
+            nonlinearity='relu',
+            layer_type=LowRankLinear,
+            max_rank=None,
+            init_weights=None,
+            model_filename=None, # file with model parameters
+            to_freeze = [], # parameters to keep frozen; list with elements in ['i2h', 'h2h', 'h2o']
+            from_file = [], # parameters to set from file; list with elements in ['i2h', 'h2h', 'h2o']
+            bias=True,
+            device="cpu",
+            train_i2h = True,
+            sim_id = None,
+        ):
+
+        super(RNN, self).__init__()
+        init=init_weights
+        self._model_filename=model_filename
+
+        self.device = device
+        # Defining the number of layers and the nodes in each layer
+        self.d_input = d_input
+        self.d_output = d_output
+        self.d_hidden = d_hidden
+
+        self.i2h = nn.Linear(d_input, d_hidden, bias=0)
+
+        if layer_type == LowRankLinear:
+            self.h2h = LowRankLinear(d_hidden, d_hidden, max_rank=max_rank, bias=bias)
+        else:
+            self.h2h = layer_type(d_hidden, d_hidden, bias=bias)
+
+        self.h2o = nn.Linear(d_hidden, d_output, bias=bias)
+
+        if nonlinearity in [None, 'linear']:
+            self.phi = lambda x: x
+        elif nonlinearity == 'relu':
+            self.phi = lambda x: F.relu(x)
+        elif nonlinearity == 'sigmoid':
+            self.phi = lambda x: F.sigmoid(x)
+        elif nonlinearity == 'tanh':
+            self.phi = lambda x: F.tanh(x)
+        else:
+            raise NotImplementedError("activation function " + \
+                            f"\"{nonlinearity}\" not implemented")
+
+        if output_activation in [None, 'linear']:
+            self.out_phi = lambda x: x
+        elif output_activation == 'softmax':
+            self.out_phi = lambda x: F.softmax(x, dim=-1)
+        else:
+            raise NotImplementedError("output activation function " + \
+                            f"\"{output_activation}\" not implemented")
+
+        # convert drop_l into a list of strings
+        if drop_l == None:
+            drop_l = ""
+        elif drop_l == "all":
+            drop_l = ",".join([str(i+1) for i in range(self.n_layers)])
+        drop_l = drop_l.split(",")
+
+        self.initialize_weights(init, seed=sim_id)
+
+        if len(from_file):
+            self.load_state_dict(torch.load(self._model_filename), modules_to_load=from_file)
+
+        if 'i2h' in to_freeze:
+            freeze(self.i2h)
+        if 'h2h' in to_freeze:
+            freeze(self.h2h)
+        if 'h2o' in to_freeze:
+            freeze(self.h2o)
+
+
+    def load_state_dict(self, state_dict, strict=True, modules_to_load=None):
+        """
+        Custom load_state_dict that optionally filters the keys to load only a subset of sub-modules.
+        
+        :param state_dict: The state dictionary to load.
+        :param strict: Whether to check if all keys in state_dict match all keys in the module.
+        :param modules_to_load: A list of module names (strings, e.g., ['layer1']) to load. 
+                                If None, all modules are loaded (default behavior).
+        """
+        if modules_to_load is not None:
+            # Build a set of prefixes (e.g., 'layer1.', 'layer2.')
+            prefixes = tuple(f'{name}.' for name in modules_to_load)
+            
+            # Filter the incoming state_dict
+            filtered_state_dict = {}
+            missing_keys_due_to_filter = []
+            
+            for k, v in state_dict.items():
+                if k.startswith(prefixes):
+                    filtered_state_dict[k] = v
+                else:
+                    # Keep track of keys we ignored because they weren't in the list
+                    missing_keys_due_to_filter.append(k)
+
+            print(f"\n[Parent Load] Loading only modules: {modules_to_load}. Filtered keys: {list(filtered_state_dict.keys())}")
+            
+            # Load the filtered state dict using the standard recursive process
+            # We set strict=False here because we have intentionally removed keys
+            result = super().load_state_dict(filtered_state_dict, strict=False)
+
+            # The keys we removed are now 'missing' from the load operation.
+            # We must re-add them to the 'unexpected' list of the final result, 
+            # as they were present in the input but intentionally ignored.
+            final_unexpected_keys = result.unexpected_keys + missing_keys_due_to_filter
+            return LoadStateDictResult(result.missing_keys, final_unexpected_keys)
+
+        else:
+            # Default behavior: load everything
+            return super().load_state_dict(state_dict, strict=strict)
+
+
+    def initialize_weights(self, init, seed=None):
+
+        if seed is not None:
+            torch.manual_seed(1990+seed)
+
+        if init == None:
+            return
+        elif init == "Rich":
+            # initialisation of the weights -- N(0, 1/n)
+            init_f = lambda f_in: 1./f_in
+        elif init == "Lazy":
+            # initialisation of the weights -- N(0, 1/sqrt(n))
+            init_f = lambda f_in: 1./np.sqrt(f_in)
+        elif init == "Const":
+            # initialisation of the weights independent of n
+            init_f = lambda f_in: 0.001
+        else:
+            raise ValueError(
+                f"Invalid init option '{init}'\n" + \
+                 "Choose either None, 'Rich', 'Lazy' or 'Const'")
+        
+        for name, param in self.named_parameters():
+            if "weight" in name and param.requires_grad:
+                f_in = param.data.size(1)  # fan-in
+                std = init_f(f_in)
+                param.data.normal_(0., std)
+
+    def __hidden_update (self, h, x):
+        '''
+        A single iteration of the RNN function
+        h: hidden activity
+        x: input
+        '''
+        zi = self.i2h (x)
+        zh = self.h2h (h)
+        return self.phi (zh + zi)
+
+    def step (self, h, x):
+        return self.__hidden_update(h,x)
+
+    def forward(self, x, mask=None, delay=0):
+        '''
+        x
+        ---
+        seq_length, batch_size, d_input
+        or
+        seq_length, d_input
+
+        mask: torch.Tensor of bools
+            True for active neurons, False for ablated neurons
+        
+        delay: int
+            Number of time steps to allow after the input
+        '''
+
+        if mask is not None:
+            assert isinstance(mask, torch.Tensor) and mask.shape == (self.d_hidden,), \
+                f"`mask` must be a 1D torch tensor with the same size as the hidden layer"
+            mask = mask.to(self.device)
+            _masking = lambda h: h * mask[None,:]
+        else:
+            _masking = lambda h: h
+
+        # _shape = seq_length, batch_size, n_hidden
+        # or 
+        # _shape = seq_length, n_hidden
+        # This is saved here to remove the batch dimension
+        # after the processing, if it is not present in input
+        _shape = *x.shape[:-1], self.d_hidden
+        # print("_shape ", _shape)
+
+        # If batch dimension missing, add it (in the middle -- as in the
+        # default implementation of pytorch RNN module).
+        # This allows to treat an input containing a batch of sequences
+        # in the same way as a single sequence.
+        # print(x.shape)
+        if len(x.shape) == 2:
+            x = torch.reshape(x, (x.shape[0], 1, x.shape[1]) )
+        # print("x.shape (reshaped) ", x.shape)
+
+        # pad input with 0 along the time axis for `delay` time steps
+
+        if delay != 0:
+            assert isinstance(delay, int), "delay must be an integer"
+            x = torch.cat([x, torch.zeros((delay,*x.shape[1:]))], dim=0)
+            # x = torch.cat([x, torch.zeros((x.shape[0], delay, x.shape[-1]))], dim=1)
+
+            _shape = _shape[0]+delay, *_shape[1:]
+
+        # initialization of net        
+        # h0 = torch.randn(x.shape[1], self.d_hidden)
+        h0 = torch.zeros(x.shape[1], self.d_hidden)
+        
+        # batch_size, n_hidden
+        ht = _masking(h0)
+        hidden = []
+
+        # t is the sequence of time-steps
+        for t, xt in enumerate(x):
+
+            # xt = batch_size, n_input
+            # zt = batch_size, n_hidden
+
+            # process input to feed into recurrent network
+            # zi = self.i2h (xt)
+            # zh = self.h2h (ht)
+            # z = self.phi (zh + zi)
+            z = self.__hidden_update(ht, xt)
+            z = _masking(z)
+
+            hidden.append(z)
+            ht = z
+
+        # print('before', np.shape(hidden))
+        hidden = torch.reshape(torch.stack(hidden), _shape)
+        # print('after', np.shape(hidden))
+
+        output = self.h2o(hidden)
+        # print('outputshape', np.shape(output))
+
+        return hidden, output
+
+    def jacobian (self, h, x, mask=None): # remember to change when ablating
+        '''
+        Returns the Jacobian of the RNN, evaluated at the hidden activity `h`
+        and for instantaneous input `x`
+        '''
+        _h = h.clone().detach().requires_grad_(True)
+        _x = x.clone().detach().requires_grad_(False)
+        _f = lambda h: self.__hidden_update(h, _x)
+        _grad = torch.autograd.functional.jacobian(_f, _h)
+        return _grad
+
+    # def get_activity(self, x):
+
+    #   with torch.no_grad():
+
+    #       _x = x.clone().detach().to(self.device)
+
+    #       ht, hT, _  = self.forward(_x)
+
+    #       # print('ht', np.shape(ht)) # activity for whole sequence
+    #       # print('hT', np.shape(hT)) # activity for last element of sequence
+
+    #       y = ht.permute(1,0,2) # y is of size num_tokens (train/test) x L x N 
+
+    #   return y
+
+
+class RNNEncoder(nn.Module):
+    def __init__(self, d_input, d_hidden, num_layers, d_latent, nonlinearity, device,
+            model_filename, from_file, to_freeze, init_weights, layer_type):
+        super(RNNEncoder, self).__init__()
+        
+        # RNN: d_input -> d_latent (via h2o layer)
+        self.rnn = RNN(d_input, d_hidden, num_layers, d_latent, nonlinearity=nonlinearity, device=device,
+            model_filename=model_filename, from_file=from_file,
+            to_freeze=to_freeze, init_weights=init_weights, layer_type=layer_type)
+
+    def forward(self, x, delay=0):
+        # x: (sequence_length, batch_size, d_input) 
+        # output: (sequence_length, batch_size, d_hidden)
+        # h: (num_layers, batch_size, d_hidden)
+        hidden, projected = self.rnn(x, delay=delay)
+        return hidden, projected[-1]
+
+class RNNDecoder(nn.Module):
+    def __init__(self, d_latent, d_hidden, num_layers, d_input, nonlinearity, device,
+            init_weights, layer_type, sequence_length):
+        super(RNNDecoder, self).__init__()
+        # RNN: d_latent -> d_input
+
+        self.rnn = RNN(d_latent, d_hidden, num_layers, d_input, nonlinearity=nonlinearity, device=device,
+            init_weights=init_weights, layer_type=layer_type)
+        
+        self.sequence_length = sequence_length
+
+    def repeat_latent(self, latent):
+        return latent.unsqueeze(0).expand(self.sequence_length, *([-1] * latent.dim()))
+
+    def forward(self, latent, delay=0):
+        _, output = self.rnn(self.repeat_latent(latent), delay=0)
+        return output
+
+class RNNAutoencoder(nn.Module):
+    def __init__(self, d_input, d_hidden, num_layers, d_latent, sequence_length,
+            nonlinearity='relu',
+            device="cpu",
+            model_filename=None, # file with model parameters
+            to_freeze = [], # parameters to keep frozen; list with elements in ['i2h', 'h2h', 'h2o']
+            from_file = [], # parameters to set from file; list with elements in ['i2h', 'h2h', 'h2o']
+            init_weights=None,
+            layer_type=nn.Linear):
+        super(RNNAutoencoder, self).__init__()
+
+        self.d_input = d_input
+        self.d_hidden = d_hidden
+        self.d_latent = d_latent
+        self.num_layers = num_layers
+        self.sequence_length = sequence_length
+        self.device = device
+
+        self.encoder = RNNEncoder(d_input, d_hidden, num_layers, d_latent, nonlinearity, device,
+            model_filename, from_file, to_freeze, init_weights, layer_type)
+        # The decoder reads one output token per timestep from the repeated global latent.
+        self.decoder = RNNDecoder(d_latent, d_hidden, num_layers, d_input, nonlinearity, device,
+            init_weights=init_weights, layer_type=layer_type, sequence_length=sequence_length)
+
+    @property
+    def h2h (self):
+        return self.encoder.rnn.h2h
+
+    def forward(self, x, mask=None, delay=0):
+
+        self.delay = delay
+        if mask is not None:
+            assert isinstance(mask, torch.Tensor) and mask.shape == (self.d_hidden,), \
+                f"`mask` must be a 1D torch tensor with the same size as the hidden layer"
+            mask = mask.to(self.device)
+            _masking = lambda h: h * mask[None,:]
+        else:
+            _masking = lambda h: h
+
+        hidden, latent = self.encoder(x, delay=self.delay)
+        reconstructed = self.decoder(latent, delay=0)
+        return hidden, latent, reconstructed
